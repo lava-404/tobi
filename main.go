@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"log"
 	"net/http"
@@ -10,8 +11,41 @@ import (
 	"time"
 )
 
+type Backend struct {
+	Url            *url.URL
+	Weight         int32
+	BackendHandler func(w http.ResponseWriter, req *http.Request)
+	CurrentWeight  int32
+}
+type backendURLKey struct{}
+
 func main() {
 
+	backendHandler := func(w http.ResponseWriter, req *http.Request) {
+		io.WriteString(w, "HelloWorld")
+	}
+
+	backendOne := Backend{
+		Url:            makeUrl("http://localhost:9001"),
+		Weight:         5,
+		BackendHandler: backendHandler,
+		CurrentWeight:  0,
+	}
+	backendTwo := Backend{
+		Url:            makeUrl("http://localhost:9002"),
+		Weight:         3,
+		BackendHandler: backendHandler,
+		CurrentWeight:  0,
+	}
+	backendThree := Backend{
+		Url:            makeUrl("http://localhost:9003"),
+		Weight:         4,
+		BackendHandler: backendHandler,
+		CurrentWeight:  0,
+	}
+
+	backends := []*Backend{&backendOne, &backendTwo, &backendThree}
+	makeBackendServers(backends)
 	bucket := 0
 	var mu sync.Mutex
 
@@ -31,42 +65,96 @@ func main() {
 		}
 	}()
 
-	//printing the og helloworld
-	backendHandler := func(w http.ResponseWriter, req *http.Request) {
-		io.WriteString(w, "HelloWorld")
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			target := pr.In.Context().Value(backendURLKey{}).(*url.URL)
+			pr.SetURL(target)
+		},
 	}
-	backendMux := http.NewServeMux()
-	backendMux.HandleFunc("/hello", backendHandler)
-	//go because we want it to have a concurrent goroutine (since they are shaing http resources hehe)
-	go func() {
-		log.Fatal(http.ListenAndServe(":9000", backendMux))
-	}()
 
-	target, err := url.Parse("http://localhost:9000")
-	if err != nil {
-		log.Fatal(err)
-	}
-	//creates a reverse proxy listening to backend, hail package http
-	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxyMux := http.NewServeMux()
+
 	proxyMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		checkTokens(w, r, proxy, &bucket, &mu)
+
+		// First: rate limit
+		if !checkTokens(&bucket, &mu) {
+			http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
+			return
+		}
+
+		// Second: select backend
+		backend := loadBalancer(backends)
+
+		if backend == nil {
+			http.Error(w, "No available backend", http.StatusServiceUnavailable)
+			return
+		}
+
+		// Third: attach selected backend URL to this request
+		ctx := context.WithValue(r.Context(), backendURLKey{}, backend.Url)
+		r = r.WithContext(ctx)
+
+		// Fourth: forward through the SAME proxy
+		proxy.ServeHTTP(w, r)
 	})
+
 	log.Fatal(http.ListenAndServe(":8080", proxyMux))
 
 }
 
 // checks tokens before each request or returns 429
-func checkTokens(w http.ResponseWriter, r *http.Request, proxy *httputil.ReverseProxy, bucket *int, mu *sync.Mutex) {
+func checkTokens(bucket *int, mu *sync.Mutex) bool {
 	mu.Lock()
-	if *bucket >= 1 {
-		*bucket--
-		mu.Unlock()
+	defer mu.Unlock()
 
-		proxy.ServeHTTP(w, r)
-		return
+	if *bucket < 1 {
+		return false
 	}
-	mu.Unlock()
-	http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
+
+	*bucket--
+	return true
+}
+
+func makeUrl(rawUrl string) *url.URL {
+	target, err := url.Parse(rawUrl)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return target
+}
+
+func makeBackendServers(backends []*Backend) {
+
+	for _, backend := range backends {
+		backendMux := http.NewServeMux()
+		backendMux.HandleFunc("/hello", backend.BackendHandler)
+		//go because we want it to have a concurrent goroutine (since they are shaing http resources hehe)
+		go func() {
+			log.Fatal(http.ListenAndServe(backend.Url.Host, backendMux))
+		}()
+	}
+	//printing the og helloworld
+
+}
+
+func loadBalancer(backends []*Backend) *Backend {
+	for _, backend := range backends {
+		backend.CurrentWeight += backend.Weight
+	}
+	var chosenBackend *Backend
+	maxWeight := int32(0)
+
+	for _, backend := range backends {
+
+		if backend.CurrentWeight < maxWeight {
+			continue
+		} else {
+			maxWeight = backend.CurrentWeight
+			chosenBackend = backend
+		}
+
+	}
+	chosenBackend.CurrentWeight = chosenBackend.CurrentWeight - chosenBackend.Weight
+	return chosenBackend
 
 }
