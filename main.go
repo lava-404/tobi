@@ -15,9 +15,10 @@ func main() {
 	bucket := 0
 	var mu sync.Mutex
 
-	//refill bucket each second
+	//refill bucket each second in a different go routine
 	go func() {
 		ticker := time.NewTicker(time.Second)
+		//ticker stops after the loop has run faaah
 		defer ticker.Stop()
 
 		for range ticker.C {
@@ -29,11 +30,14 @@ func main() {
 			mu.Unlock()
 		}
 	}()
+
+	//printing the og helloworld
 	backendHandler := func(w http.ResponseWriter, req *http.Request) {
 		io.WriteString(w, "HelloWorld")
 	}
 	backendMux := http.NewServeMux()
 	backendMux.HandleFunc("/hello", backendHandler)
+	//go because we want it to have a concurrent goroutine (since they are shaing http resources hehe)
 	go func() {
 		log.Fatal(http.ListenAndServe(":9000", backendMux))
 	}()
@@ -42,6 +46,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	//creates a reverse proxy listening to backend, hail package http
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxyMux := http.NewServeMux()
 	proxyMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -51,6 +56,7 @@ func main() {
 
 }
 
+// checks tokens before each request or returns 429
 func checkTokens(w http.ResponseWriter, r *http.Request, proxy *httputil.ReverseProxy, bucket *int, mu *sync.Mutex) {
 	mu.Lock()
 	if *bucket >= 1 {
